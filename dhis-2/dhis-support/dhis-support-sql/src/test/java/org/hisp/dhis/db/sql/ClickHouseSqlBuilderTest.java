@@ -134,6 +134,13 @@ class ClickHouseSqlBuilderTest {
     assertFalse(sqlBuilder.supportsCorrelatedSubqueryOnSourceTables());
   }
 
+  @Test
+  void testRequiresTableMetadataRefresh() {
+    assertFalse(sqlBuilder.requiresTableMetadataRefresh());
+    assertThrows(
+        UnsupportedOperationException.class, () -> sqlBuilder.refreshTable("immunization"));
+  }
+
   // Utilities
 
   @Test
