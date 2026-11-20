@@ -172,7 +172,7 @@ public class DataIntegrityController {
    * checks present in the cache are returned, regardless of the age of the result, so that a
    * monitoring system does not mark the series as stale between check runs. A check that failed
    * with an error reports a count of -1. The finished timestamp shows the age of each cached
-   * result, so stale or missing results can be detected.
+   * result. A result that is missing has no timestamp; detect it with absent().
    *
    * @return A string containing the metrics in Prometheus format.
    */
