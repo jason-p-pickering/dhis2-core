@@ -64,7 +64,8 @@ public class LinkTableWriter {
   private static final Set<String> ROLES =
       Set.of(
           "org.hisp.dhis.organisationunit.OrganisationUnitGroup.members",
-          "org.hisp.dhis.program.Program.organisationUnits");
+          "org.hisp.dhis.program.Program.organisationUnits",
+          "org.hisp.dhis.dataset.DataSet.sources");
 
   private final EntityManager entityManager;
 
