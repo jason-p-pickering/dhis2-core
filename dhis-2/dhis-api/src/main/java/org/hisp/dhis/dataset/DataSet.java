@@ -249,7 +249,9 @@ public class DataSet extends BaseMetadataObject
           @JoinColumn(
               name = "sourceid",
               foreignKey = @ForeignKey(name = "fk_dataset_organisationunit")))
-  @Cache(usage = CacheConcurrencyStrategy.READ_WRITE)
+  // No L2 cache: a data set can be assigned to hundreds of thousands of org units, the set is
+  // rarely read through L2, and every load or eviction moves the whole set. Without a cached copy,
+  // single assignments can be written to the join table directly (see LinkTableWriter).
   private Set<OrganisationUnit> sources = new HashSet<>();
 
   /** The Sections associated with the DataSet. */
