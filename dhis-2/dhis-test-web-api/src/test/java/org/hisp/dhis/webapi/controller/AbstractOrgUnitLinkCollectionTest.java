@@ -119,6 +119,11 @@ abstract class AbstractOrgUnitLinkCollectionTest extends PostgresControllerInteg
   /** The join table, e.g. orgunitgroupmembers. */
   protected abstract String joinTable();
 
+  /** The join table's org unit id column, organisationunitid unless the mapping names it else. */
+  protected String orgUnitIdColumn() {
+    return "organisationunitid";
+  }
+
   /** The owner's API collection property, organisationUnits for all current owners. */
   protected String ownerProperty() {
     return "organisationUnits";
@@ -441,7 +446,8 @@ abstract class AbstractOrgUnitLinkCollectionTest extends PostgresControllerInteg
   void testSupportedRoles() {
     assertTrue(linkTableWriter.supports(ownerRole()));
     // not on the allowlist (yet)
-    assertFalse(linkTableWriter.supports("org.hisp.dhis.dataset.DataSet.sources"));
+    assertFalse(
+        linkTableWriter.supports("org.hisp.dhis.category.CategoryOption.organisationUnits"));
     // inverse side
     assertFalse(linkTableWriter.supports(inverseRole()));
   }
@@ -457,7 +463,7 @@ abstract class AbstractOrgUnitLinkCollectionTest extends PostgresControllerInteg
                 + joinTable()
                 + "'::regclass and i.indisprimary",
             String.class);
-    assertEquals(Set.of(ownerIdColumn(), "organisationunitid"), Set.copyOf(columns));
+    assertEquals(Set.of(ownerIdColumn(), orgUnitIdColumn()), Set.copyOf(columns));
   }
 
   private static void await(CountDownLatch latch) {
@@ -519,7 +525,8 @@ abstract class AbstractOrgUnitLinkCollectionTest extends PostgresControllerInteg
     List<String> rows =
         jdbcTemplate.queryForList(
             ("select ou.uid from %s l join %s o on o.%s = l.%s"
-                    + " join organisationunit ou on ou.organisationunitid = l.organisationunitid"
+                    + " join organisationunit ou on ou.organisationunitid = l."
+                    + orgUnitIdColumn()
                     + " where o.uid = ?")
                 .formatted(joinTable(), ownerTable(), ownerIdColumn(), ownerIdColumn()),
             String.class,
