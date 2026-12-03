@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2004-2022, University of Oslo
+ * Copyright (c) 2004-2026, University of Oslo
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -211,5 +211,17 @@ class DataIntegritySummaryControllerTest extends AbstractDataIntegrityIntegratio
     switchToNewUser("no-maintenance", "F_DATAELEMENT_PUBLIC_ADD");
     assertStatus(HttpStatus.FORBIDDEN, GET("/dataIntegrity/summary/completed"));
     assertStatus(HttpStatus.FORBIDDEN, GET("/dataIntegrity/summary"));
+  }
+
+  @Test
+  void testGetSummaryMetricsWithoutObjectType() {
+    postSummary("indicators_with_identical_formulas");
+    String content =
+        GET("/api/dataIntegrity/metrics", HttpClientAdapter.Accept("text/plain"))
+            .content("text/plain");
+    assertTrue(
+        content.contains(
+            "dhis_data_integrity_issues_count_total{check=\"indicators_with_identical_formulas\",severity=\"WARNING\",object_type=\"\"}"),
+        "Missing object type should be an empty label value:\n" + content);
   }
 }
