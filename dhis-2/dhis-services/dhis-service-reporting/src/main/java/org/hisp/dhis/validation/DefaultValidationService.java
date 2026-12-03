@@ -30,6 +30,8 @@
 package org.hisp.dhis.validation;
 
 import static org.hisp.dhis.expression.ParseType.VALIDATION_RULE_EXPRESSION;
+import static org.hisp.dhis.scheduling.JobProgress.FailurePolicy.FAIL;
+import static org.hisp.dhis.scheduling.JobProgress.FailurePolicy.SKIP_ITEM_OUTLIER;
 import static org.hisp.dhis.scheduling.JobProgress.FailurePolicy.SKIP_STAGE;
 
 import com.google.common.collect.Iterables;
@@ -52,6 +54,7 @@ import org.hisp.dhis.common.DimensionItemType;
 import org.hisp.dhis.common.DimensionalItemId;
 import org.hisp.dhis.common.DimensionalItemObject;
 import org.hisp.dhis.common.SetMap;
+import org.hisp.dhis.common.UID;
 import org.hisp.dhis.dataanalysis.ValidationRuleExpressionDetails;
 import org.hisp.dhis.dataelement.DataElement;
 import org.hisp.dhis.dataelement.DataElementOperand;
@@ -140,9 +143,32 @@ public class DefaultValidationService implements ValidationService {
 
     clock.logTime("Initialized validation analysis");
 
-    List<ValidationResult> results = Validator.validate(context, runner, progress);
+    boolean replace = context.isPersistResults() && parameters.isReplacePersistedResults();
 
-    if (context.isPersistResults()) {
+    // Replacing removes persisted violations that were not found again, so it must not run on
+    // partial results: a failing org unit chunk aborts the analysis instead of being skipped
+    List<ValidationResult> results =
+        Validator.validate(context, runner, progress, replace ? FAIL : SKIP_ITEM_OUTLIER);
+
+    if (replace) {
+      boolean complete = !context.isAnalysisComplete();
+      if (!complete) {
+        log.warn(
+            "Validation analysis reached {} results; persisted results are updated but resolved"
+                + " violations are not removed",
+            parameters.getMaxResults());
+      }
+      progress.startingStage("Replacing persisted results", SKIP_STAGE);
+      progress.runStage(
+          () ->
+              validationResultService.replaceValidationResults(
+                  parameters.getOrgUnit(),
+                  parameters.isIncludeOrgUnitDescendants(),
+                  parameters.getValidationRules(),
+                  parameters.getPeriods(),
+                  context.getValidationResults(),
+                  complete));
+    } else if (context.isPersistResults()) {
       progress.startingStage("Persisting Results", SKIP_STAGE);
       progress.runStage(
           () -> validationResultService.upsertValidationResults(context.getValidationResults()));
@@ -261,22 +287,27 @@ public class DefaultValidationService implements ValidationService {
     User currentUser = userService.getUserByUsername(CurrentUserUtil.getCurrentUsername());
     Map<PeriodType, PeriodTypeExtended> periodTypeXMap = getExtendedPeriods(parameters);
 
+    List<OrganisationUnit> orgUnits = getOrganisationUnits(parameters);
+
     ExpressionParams baseExParams =
-        getExpressionInfo(periodTypeXMap, parameters.getValidationRules());
+        getExpressionInfo(
+            periodTypeXMap, parameters.getValidationRules(), orgUnits, parameters.getOrgUnit());
 
     ValidationRunContext.Builder builder =
         ValidationRunContext.newBuilder()
-            .withOrgUnits(getOrganisationUnits(parameters))
+            .withOrgUnits(orgUnits)
             .withPeriodTypeXs(new ArrayList<>(periodTypeXMap.values()))
             .withSendNotifications(parameters.isSendNotifications())
             .withPersistResults(parameters.isPersistResults())
+            .withFailOnAnalyticsError(
+                parameters.isPersistResults() && parameters.isReplacePersistedResults())
             .withAttributeCombo(parameters.getAttributeOptionCombo())
             .withDefaultAttributeCombo(categoryService.getDefaultCategoryOptionCombo())
             .withBaseExParams(baseExParams)
             .withItemMap(baseExParams.getItemMap())
             .withMaxResults(parameters.getMaxResults());
 
-    if (currentUser != null) {
+    if (currentUser != null && parameters.isApplyUserDimensionConstraints()) {
       builder
           .withCoDimensionConstraints(categoryService.getCoDimensionConstraints(currentUser))
           .withCogDimensionConstraints(categoryService.getCogDimensionConstraints(currentUser));
@@ -359,7 +390,10 @@ public class DefaultValidationService implements ValidationService {
   }
 
   private ExpressionParams getExpressionInfo(
-      Map<PeriodType, PeriodTypeExtended> periodTypeXMap, Collection<ValidationRule> rules) {
+      Map<PeriodType, PeriodTypeExtended> periodTypeXMap,
+      Collection<ValidationRule> rules,
+      List<OrganisationUnit> orgUnits,
+      OrganisationUnit root) {
     SetMap<PeriodTypeExtended, DimensionalItemId> periodItemIds = new SetMap<>();
 
     Set<DimensionalItemId> allItemIds = new HashSet<>();
@@ -380,7 +414,13 @@ public class DefaultValidationService implements ValidationService {
 
     saveObjectsInPeriodTypeX(periodItemIds, baseExParams.getItemMap());
 
-    return baseExParams;
+    return baseExParams.toBuilder()
+        .orgUnitGroupMemberCounts(
+            expressionService.getOrgUnitGroupMemberCounts(
+                UID.of(expressionInfo.getOrgUnitGroupCountIds()),
+                orgUnits,
+                root == null ? Set.of() : Set.of(root)))
+        .build();
   }
 
   private Set<DimensionalItemId> addToExpressionInfo(ExpressionInfo exInfo, Expression expr) {

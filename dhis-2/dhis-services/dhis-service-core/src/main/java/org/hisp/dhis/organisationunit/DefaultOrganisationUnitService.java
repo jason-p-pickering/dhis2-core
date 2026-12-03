@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2004-2022, University of Oslo
+ * Copyright (c) 2004-2026, University of Oslo
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -274,7 +274,6 @@ public class DefaultOrganisationUnitService implements OrganisationUnitService {
     OrganisationUnitQueryParams params = new OrganisationUnitQueryParams();
     params.setParents(Sets.newHashSet(organisationUnit));
     params.setMaxLevels(levels);
-    params.setFetchChildren(true);
     params.setOrderBy(orderBy);
 
     return organisationUnitStore.getOrganisationUnits(params);
@@ -345,6 +344,12 @@ public class DefaultOrganisationUnitService implements OrganisationUnitService {
   @Transactional(readOnly = true)
   public int getNumberOfOrganisationalLevels() {
     return organisationUnitStore.getMaxLevel();
+  }
+
+  @Override
+  @Transactional(readOnly = true)
+  public Set<UID> getParentUidsOfUnitsWithGeometry(Collection<Integer> childLevels) {
+    return organisationUnitStore.getParentUidsOfUnitsWithGeometry(childLevels);
   }
 
   @Override

@@ -401,7 +401,7 @@ public class DataHandler {
     long indicatorValues = multiplySaturated(permutations, indicators.size());
 
     if (indicatorValues >= LOG_INDICATOR_VALUES_MIN) {
-      log.debug(
+      log.info(
           "Analytics indicator values: {} ({} permutations x {} indicators) in {} ms, dimensions: {}",
           indicatorValues,
           permutations,

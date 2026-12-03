@@ -46,6 +46,9 @@ import static org.hisp.dhis.expression.ParseType.INDICATOR_EXPRESSION;
 import static org.hisp.dhis.expression.ParseType.VALIDATION_RULE_EXPRESSION;
 import static org.hisp.dhis.scheduling.JobProgress.FailurePolicy.SKIP_ITEM;
 
+import java.lang.management.ManagementFactory;
+import java.text.SimpleDateFormat;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
@@ -56,6 +59,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -66,6 +70,7 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import javax.annotation.CheckForNull;
 import javax.annotation.Nonnull;
 import javax.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
@@ -75,6 +80,7 @@ import org.hisp.dhis.antlr.ParserException;
 import org.hisp.dhis.cache.Cache;
 import org.hisp.dhis.cache.CacheProvider;
 import org.hisp.dhis.common.IdentifiableObject;
+import org.hisp.dhis.common.UID;
 import org.hisp.dhis.dataelement.DataElement;
 import org.hisp.dhis.dataelement.DataElementService;
 import org.hisp.dhis.dataentryform.DataEntryFormService;
@@ -84,6 +90,8 @@ import org.hisp.dhis.dataset.DataSetService;
 import org.hisp.dhis.expression.Expression;
 import org.hisp.dhis.expression.ExpressionService;
 import org.hisp.dhis.expression.ExpressionValidationOutcome;
+import org.hisp.dhis.external.conf.ConfigurationKey;
+import org.hisp.dhis.external.conf.DhisConfigurationProvider;
 import org.hisp.dhis.external.location.LocationManager;
 import org.hisp.dhis.external.location.LocationManagerException;
 import org.hisp.dhis.i18n.I18n;
@@ -101,7 +109,11 @@ import org.hisp.dhis.programrule.ProgramRuleAction;
 import org.hisp.dhis.programrule.ProgramRuleActionService;
 import org.hisp.dhis.programrule.ProgramRuleVariable;
 import org.hisp.dhis.programrule.ProgramRuleVariableService;
+import org.hisp.dhis.scheduling.JobConfiguration;
+import org.hisp.dhis.scheduling.JobConfigurationStore;
+import org.hisp.dhis.scheduling.JobEntry;
 import org.hisp.dhis.scheduling.JobProgress;
+import org.hisp.dhis.scheduling.JobSchedulerLoopService;
 import org.hisp.dhis.schema.Schema;
 import org.hisp.dhis.schema.SchemaService;
 import org.hisp.dhis.validation.ValidationRule;
@@ -117,6 +129,14 @@ import org.springframework.transaction.annotation.Transactional;
 @Transactional
 @RequiredArgsConstructor
 public class DefaultDataIntegrityService implements DataIntegrityService {
+
+  /**
+   * A job marked as running for which this server shows no sign of life for this long, and which
+   * this server does not execute, is reported. The margin covers the moment between marking a job
+   * as running and starting to execute it.
+   */
+  private static final int JOB_NOT_ALIVE_SECONDS = 60;
+
   private static final String FORMULA_SEPARATOR = "#";
 
   private final I18nManager i18nManager;
@@ -148,6 +168,12 @@ public class DefaultDataIntegrityService implements DataIntegrityService {
   private final DataIntegrityStore dataIntegrityStore;
 
   private final SchemaService schemaService;
+
+  private final DhisConfigurationProvider dhisConfigurationProvider;
+
+  private final JobConfigurationStore jobConfigurationStore;
+
+  private final JobSchedulerLoopService jobSchedulerLoopService;
 
   private Cache<DataIntegritySummary> summaryCache;
 
@@ -189,8 +215,13 @@ public class DefaultDataIntegrityService implements DataIntegrityService {
 
   @Nonnull
   @Override
-  public Set<String> getCompletedSummaryChecks() {
-    return stream(summaryCache.keys().spliterator(), false).collect(toUnmodifiableSet());
+  public Set<String> getCompletedSummaryChecks(@CheckForNull Duration maxAge) {
+    Predicate<DataIntegritySummary> recent = finishedWithinLast(maxAge);
+    // copy the keys first, because reading can remove an unreadable entry
+    List<String> names = stream(summaryCache.keys().spliterator(), false).toList();
+    return names.stream()
+        .filter(name -> readCached(summaryCache, name).filter(recent).isPresent())
+        .collect(toUnmodifiableSet());
   }
 
   @Nonnull
@@ -367,9 +398,75 @@ public class DefaultDataIntegrityService implements DataIntegrityService {
     return issues;
   }
 
+  /**
+   * Reports jobs that are marked as running but that this server does not execute, for example
+   * because the server was restarted or crashed during the run. Such a job blocks every other job
+   * of its type until the stale-job timeout passes. In a cluster another server can execute the
+   * job, so the check reports nothing there.
+   */
+  List<DataIntegrityIssue> getJobsRunningButNotExecuting() {
+    return getJobsRunningButNotExecuting(
+        new Date(ManagementFactory.getRuntimeMXBean().getStartTime()));
+  }
+
+  /**
+   * @param serverStart when this server started; a job last alive before that was stopped by the
+   *     restart, which the comment says explicitly because that is what admins need to know
+   */
+  List<DataIntegrityIssue> getJobsRunningButNotExecuting(Date serverStart) {
+    if (isMultiServer()) return List.of();
+    Set<UID> executing = jobSchedulerLoopService.getLocallyRunningJobIds();
+    List<DataIntegrityIssue> issues = new ArrayList<>();
+    for (JobEntry job : jobConfigurationStore.getStaleConfigurations(JOB_NOT_ALIVE_SECONDS)) {
+      if (executing.contains(job.id())) continue;
+      boolean stoppedByRestart = job.lastAlive() != null && job.lastAlive().before(serverStart);
+      String comment =
+          format(
+              stoppedByRestart
+                  ? "%s, started %s, last progress %s, server restarted at %s"
+                  : "%s, started %s, last progress %s, not in this server's list of running jobs (server started %s)",
+              job.type().name(),
+              formatDate(job.lastExecuted()),
+              formatDate(job.lastAlive()),
+              formatDate(serverStart));
+      issues.add(new DataIntegrityIssue(job.id().getValue(), job.name(), comment, null));
+    }
+    return issues;
+  }
+
+  /**
+   * Whether other servers may run jobs from the same database: a cluster ({@code cluster.members}
+   * and {@code cluster.hostname}) or Redis, which coordinates the job scheduler across servers. A
+   * single server that uses Redis only for caching also counts, so the check is never wrong there.
+   */
+  boolean isMultiServer() {
+    return dhisConfigurationProvider.isClusterEnabled()
+        || dhisConfigurationProvider.isEnabled(ConfigurationKey.REDIS_ENABLED);
+  }
+
+  private static String formatDate(Date date) {
+    return date == null ? "unknown" : new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(date);
+  }
+
   private void registerNonDatabaseIntegrityCheck(
       DataIntegrityCheckType type,
       Class<? extends IdentifiableObject> issueIdType,
+      Supplier<List<DataIntegrityIssue>> check) {
+    registerNonDatabaseIntegrityCheck(
+        type, issueIdType, true, DataIntegritySeverity.WARNING, check);
+  }
+
+  /**
+   * @param isSlow whether the check is expensive; slow checks are excluded when running checks
+   *     without naming them explicitly
+   * @param severity set in code rather than read from i18n, because translated i18n values would
+   *     not parse as a {@link DataIntegritySeverity}
+   */
+  private void registerNonDatabaseIntegrityCheck(
+      DataIntegrityCheckType type,
+      Class<? extends IdentifiableObject> issueIdType,
+      boolean isSlow,
+      DataIntegritySeverity severity,
       Supplier<List<DataIntegrityIssue>> check) {
     String name = type.getName();
     I18n i18n = i18nManager.getI18n(DataIntegrityService.class);
@@ -385,11 +482,9 @@ public class DefaultDataIntegrityService implements DataIntegrityService {
           DataIntegrityCheck.builder()
               .name(name)
               .displayName(info.apply("name", name.replace('_', ' ')))
-              .isSlow(true)
+              .isSlow(isSlow)
               .isProgrammatic(true)
-              .severity(
-                  DataIntegritySeverity.valueOf(
-                      info.apply("severity", DataIntegritySeverity.WARNING.name()).toUpperCase()))
+              .severity(severity)
               .section(info.apply("section", "Other"))
               .description(info.apply("description", null))
               .introduction(info.apply("introduction", null))
@@ -480,6 +575,15 @@ public class DefaultDataIntegrityService implements DataIntegrityService {
         DataIntegrityCheckType.PROGRAM_RULE_ACTIONS_WITHOUT_STAGE_ID,
         ProgramRule.class,
         this::getProgramRuleActionsWithNoProgramStageId);
+    // only one server knows which jobs it runs; with several servers the check could not tell
+    if (!isMultiServer()) {
+      registerNonDatabaseIntegrityCheck(
+          DataIntegrityCheckType.JOB_CONFIGURATIONS_RUNNING_NOT_EXECUTING,
+          JobConfiguration.class,
+          false,
+          DataIntegritySeverity.CRITICAL,
+          this::getJobsRunningButNotExecuting);
+    }
   }
 
   Set<String> addSQLChecksToFlattedReport() {
@@ -633,8 +737,23 @@ public class DefaultDataIntegrityService implements DataIntegrityService {
 
   @Nonnull
   @Override
-  public Map<String, DataIntegritySummary> getSummaries(@Nonnull Set<String> checks, long timeout) {
-    return getCached(checks, timeout, summaryCache);
+  public Map<String, DataIntegritySummary> getSummaries(
+      @Nonnull Set<String> checks, long timeout, @CheckForNull Duration maxAge) {
+    return getCached(checks, timeout, summaryCache, finishedWithinLast(maxAge));
+  }
+
+  /**
+   * @param maxAge maximum age of a result, or {@code null} for any age
+   * @return a filter that accepts summaries that finished within the last {@code maxAge}
+   */
+  private static Predicate<DataIntegritySummary> finishedWithinLast(@CheckForNull Duration maxAge) {
+    if (maxAge == null) {
+      return summary -> true;
+    }
+    long oldestFinishedTime = currentTimeMillis() - maxAge.toMillis();
+    return summary ->
+        summary.getFinishedTime() != null
+            && summary.getFinishedTime().getTime() >= oldestFinishedTime;
   }
 
   // OBS! We intentionally do not open the transaction here to have each check
@@ -656,7 +775,7 @@ public class DefaultDataIntegrityService implements DataIntegrityService {
   @Nonnull
   @Override
   public Map<String, DataIntegrityDetails> getDetails(@Nonnull Set<String> checks, long timeout) {
-    return getCached(checks, timeout, detailsCache);
+    return getCached(checks, timeout, detailsCache, details -> true);
   }
 
   // OBS! We intentionally do not open the transaction here to have each check
@@ -681,7 +800,8 @@ public class DefaultDataIntegrityService implements DataIntegrityService {
     return message;
   }
 
-  private <T> Map<String, T> getCached(Set<String> checks, long timeout, Cache<T> cache) {
+  private <T> Map<String, T> getCached(
+      Set<String> checks, long timeout, Cache<T> cache, Predicate<T> accept) {
     Set<String> names = expandChecks(checks, false);
     long giveUpTime = currentTimeMillis() + timeout;
     Map<String, T> resByName = new LinkedHashMap<>();
@@ -697,12 +817,28 @@ public class DefaultDataIntegrityService implements DataIntegrityService {
       }
       for (String name : names) {
         if (!resByName.containsKey(name)) {
-          cache.get(name).ifPresent(res -> resByName.put(name, res));
+          readCached(cache, name).filter(accept).ifPresent(res -> resByName.put(name, res));
         }
       }
       retry = resByName.size() < names.size() && (timeout < 0 || currentTimeMillis() < giveUpTime);
     } while (retry);
     return resByName;
+  }
+
+  /**
+   * Reads one cached result. A result that cannot be read counts as missing and is removed from the
+   * cache. For example, a Redis entry from an older DHIS2 version can have a different class
+   * layout. Summary results do not expire, so without the removal such an entry would stay until
+   * the check runs again.
+   */
+  private static <T> Optional<T> readCached(Cache<T> cache, String name) {
+    try {
+      return cache.get(name);
+    } catch (RuntimeException ex) {
+      log.warn("Removing unreadable cached data integrity result of check {}", name, ex);
+      cache.invalidate(name);
+      return Optional.empty();
+    }
   }
 
   @FunctionalInterface
