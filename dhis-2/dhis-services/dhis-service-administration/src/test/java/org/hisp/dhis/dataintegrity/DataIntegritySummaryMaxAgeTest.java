@@ -40,6 +40,7 @@ import java.util.Set;
 import java.util.stream.Stream;
 import org.hisp.dhis.cache.Cache;
 import org.hisp.dhis.cache.CacheProvider;
+import org.hisp.dhis.external.conf.DhisConfigurationProvider;
 import org.hisp.dhis.external.location.DefaultLocationManager;
 import org.hisp.dhis.i18n.I18n;
 import org.hisp.dhis.i18n.I18nManager;
@@ -75,6 +76,8 @@ class DataIntegritySummaryMaxAgeTest {
   @Mock private I18n i18n;
 
   @Mock private DefaultLocationManager locationManager;
+
+  @Mock private DhisConfigurationProvider dhisConfigurationProvider;
 
   @InjectMocks private DefaultDataIntegrityService service;
 
