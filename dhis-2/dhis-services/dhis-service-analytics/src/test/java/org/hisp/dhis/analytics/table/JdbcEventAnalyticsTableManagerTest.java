@@ -653,6 +653,56 @@ class JdbcEventAnalyticsTableManagerTest {
   }
 
   @Test
+  void verifyPopulatingTrackerEventsFiltersByStagesOfProgram() {
+    Program programA = createProgram('A');
+    ProgramStage ps1 = createProgramStage('A', Set.of());
+    ps1.setId(12);
+    ProgramStage ps2 = createProgramStage('B', Set.of());
+    ps2.setId(9);
+    programA.setProgramStages(Set.of(ps1, ps2));
+
+    assertThat(populateAndCaptureSql(programA), containsString("and ev.programstageid in (9,12) "));
+  }
+
+  @Test
+  void verifyPopulatingTrackerEventsOfProgramWithoutStagesMatchesNoEvents() {
+    Program programA = createProgram('A');
+    programA.setProgramStages(Set.of());
+
+    assertThat(populateAndCaptureSql(programA), containsString("and ev.programstageid in (-1) "));
+  }
+
+  private String populateAndCaptureSql(Program program) {
+    when(idObjectManager.getAllNoAcl(Program.class)).thenReturn(List.of(program));
+    whenConfigurationPeriodSettings();
+
+    AnalyticsTableUpdateParams params =
+        AnalyticsTableUpdateParams.newBuilder()
+            .lastYears(2)
+            .startTime(START_TIME)
+            .today(today)
+            .build();
+
+    mockPeriodYears(List.of(2018, 2019, now().getYear()));
+
+    List<Integer> availableDataYears = periodDataProvider.getAvailableYears(DATABASE);
+
+    when(jdbcTemplate.queryForList(
+            getYearQueryForCurrentYearProgramWithRegistration(program, true, availableDataYears),
+            Integer.class))
+        .thenReturn(List.of(2018, 2019));
+
+    List<AnalyticsTable> analyticsTables = subject.getAnalyticsTables(params);
+    assertFalse(analyticsTables.isEmpty());
+
+    subject.populateTable(params, analyticsTables.get(0).getTablePartitions().get(0));
+
+    ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+    verify(jdbcTemplate).execute(sql.capture());
+    return sql.getValue();
+  }
+
+  @Test
   void verifyDataElementTypeOrgUnitFetchesOuNameWhenPopulatingEventAnalyticsTable() {
     ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
     Program programA = createProgram('A');

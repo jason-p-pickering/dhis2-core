@@ -30,6 +30,7 @@
 package org.hisp.dhis.analytics.table;
 
 import static java.lang.String.join;
+import static java.util.stream.Collectors.joining;
 import static java.util.stream.Collectors.toList;
 import static java.util.stream.Collectors.toSet;
 import static org.apache.commons.collections4.CollectionUtils.isEmpty;
@@ -92,6 +93,7 @@ import org.hisp.dhis.organisationunit.OrganisationUnitService;
 import org.hisp.dhis.period.PeriodDataProvider;
 import org.hisp.dhis.period.PeriodType;
 import org.hisp.dhis.program.Program;
+import org.hisp.dhis.program.ProgramStage;
 import org.hisp.dhis.program.ProgramType;
 import org.hisp.dhis.resourcetable.ResourceTableService;
 import org.hisp.dhis.setting.SystemSettings;
@@ -724,6 +726,7 @@ public class JdbcEventAnalyticsTableManager extends AbstractEventJdbcTableManage
                 ${extraJoinClause}\
                 where ev.lastupdated < '${startTime}' ${partitionClause} \
                 and pr.programid = ${programId} \
+                and ev.programstageid in (${programStageIds}) \
                 and (${eventDateExpression}) is not null \
                 and (ougs.startdate is null or dps.monthstartdate=ougs.startdate) \
                 and dps.year >= ${firstYear} \
@@ -736,6 +739,7 @@ public class JdbcEventAnalyticsTableManager extends AbstractEventJdbcTableManage
                 Map.entry("attributeJoinClause", attributeJoinClause),
                 Map.entry("startTime", toLongDate(params.getStartTime())),
                 Map.entry("programId", String.valueOf(program.getId())),
+                Map.entry("programStageIds", getProgramStageIds(program)),
                 Map.entry("enDeletedClause", sqlBuilder.isFalse("en", "deleted")),
                 Map.entry("teDeletedClause", sqlBuilder.isFalse("te", "deleted")),
                 Map.entry("firstYear", String.valueOf(firstYear)),
@@ -744,6 +748,26 @@ public class JdbcEventAnalyticsTableManager extends AbstractEventJdbcTableManage
                 Map.entry("extraJoinClause", collectColumnJoinClauses(columns))));
 
     populateTableInternal(tableName, columns, fromClause);
+  }
+
+  /**
+   * Returns the identifiers of the stages of the given program, as a comma-separated list. The
+   * program filter of a tracker event goes through a join, which a database reading the event table
+   * through a federated connection (Doris) cannot push to the source. A filter on the stage of the
+   * event itself can be pushed. A program without stages has no events, so an identifier which
+   * matches no stage is returned for it.
+   *
+   * @param program the {@link Program}.
+   * @return a comma-separated list of program stage identifiers.
+   */
+  private String getProgramStageIds(Program program) {
+    String ids =
+        program.getProgramStages().stream()
+            .mapToLong(ProgramStage::getId)
+            .sorted()
+            .mapToObj(String::valueOf)
+            .collect(joining(","));
+    return ids.isEmpty() ? "-1" : ids;
   }
 
   /**

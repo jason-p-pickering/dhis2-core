@@ -67,6 +67,7 @@ import org.hisp.dhis.analytics.AnalyticsTableType;
 import org.hisp.dhis.analytics.AnalyticsTableUpdateParams;
 import org.hisp.dhis.analytics.table.model.AnalyticsTable;
 import org.hisp.dhis.analytics.table.model.AnalyticsTableColumn;
+import org.hisp.dhis.analytics.table.model.AnalyticsTablePartition;
 import org.hisp.dhis.analytics.table.model.Skip;
 import org.hisp.dhis.analytics.table.setting.AnalyticsTableSettings;
 import org.hisp.dhis.analytics.table.util.ColumnMapper;
@@ -296,6 +297,39 @@ class JdbcEventAnalyticsTableManagerDorisTest {
         .withDefaultColumns(EventAnalyticsColumn.getColumns(sqlBuilder, false, true))
         .build()
         .verify();
+  }
+
+  @Test
+  void testPopulateFiltersTrackerEventsByStagesOfProgram() {
+    // Doris reads the event table from the source database and pushes only filters on its own
+    // columns. The program filter goes through a join, so without the stage filter every program
+    // reads every tracker event.
+    Program program = createProgram('A');
+    ProgramStage programStage =
+        createProgramStage(
+            'A', Set.of(createDataElement('A', ValueType.TEXT, AggregationType.NONE)));
+    programStage.setId(7001);
+    program.setProgramStages(Set.of(programStage));
+
+    when(configurationService.getConfiguration()).thenReturn(configuration);
+    when(configuration.getDataOutputPeriodTypes())
+        .thenReturn(PERIOD_TYPES.stream().collect(toUnmodifiableSet()));
+    when(idObjectManager.getAllNoAcl(Program.class)).thenReturn(List.of(program));
+    when(periodDataProvider.getAvailableYears(DATABASE)).thenReturn(List.of(2018, 2019));
+    when(jdbcTemplate.queryForList(Mockito.anyString(), Mockito.eq(Integer.class)))
+        .thenReturn(List.of(2018, 2019));
+
+    AnalyticsTableUpdateParams params =
+        AnalyticsTableUpdateParams.newBuilder().startTime(START_TIME).today(today).build();
+
+    List<AnalyticsTable> tables = subject.getAnalyticsTables(params);
+    assertThat(tables, hasSize(1));
+
+    subject.populateTable(params, new AnalyticsTablePartition(tables.get(0)));
+
+    ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+    verify(jdbcTemplate).execute(sql.capture());
+    assertTrue(sql.getValue().contains("and ev.programstageid in (7001) "), sql.getValue());
   }
 
   private String toSelectExpression(String template, String uid) {
