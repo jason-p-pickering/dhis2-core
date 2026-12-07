@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2004-2022, University of Oslo
+ * Copyright (c) 2004-2026, University of Oslo
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -33,7 +33,9 @@ import jakarta.persistence.EntityManager;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import javax.annotation.Nonnull;
 import org.hibernate.query.Query;
 import org.hisp.dhis.common.IdentifiableObjectUtils;
@@ -141,26 +143,29 @@ public class HibernateOrganisationUnitStore
         .list();
   }
 
+  // program_organisationunits and datasetsource both have a composite primary key of
+  // (program/dataset id, org unit id), so filtering by a single program/dataset id can never
+  // join more than one row per org unit. distinct is a no-op here, so drop it rather than pay
+  // for a sort/hash pass on every call.
+
   @Override
   public List<OrganisationUnit> getOrganisationUnitsWithProgram(Program program) {
     final String jpql =
-        "select distinct o from OrganisationUnit o " + "join o.programs p where p.id = :programId";
+        "select o from OrganisationUnit o join o.programs p where p.id = :programId";
 
     return getQuery(jpql).setParameter("programId", program.getId()).list();
   }
 
   @Override
   public List<OrganisationUnit> getOrganisationUnitsByProgram(String programUid) {
-    String jpql =
-        "select distinct o from OrganisationUnit o join o.programs p where p.uid = :programUid";
+    String jpql = "select o from OrganisationUnit o join o.programs p where p.uid = :programUid";
 
     return getQuery(jpql).setParameter("programUid", programUid).list();
   }
 
   @Override
   public List<OrganisationUnit> getOrganisationUnitsByDataSet(String dataSetUid) {
-    String jpql =
-        "select distinct o from OrganisationUnit o join o.dataSets d where d.uid = :dataSetUid";
+    String jpql = "select o from OrganisationUnit o join o.dataSets d where d.uid = :dataSetUid";
 
     return getQuery(jpql).setParameter("dataSetUid", dataSetUid).list();
   }
@@ -311,6 +316,28 @@ public class HibernateOrganisationUnitStore
     Integer maxLength = getSingleResult(query);
 
     return maxLength != null ? maxLength : 0;
+  }
+
+  @Override
+  public Set<UID> getParentUidsOfUnitsWithGeometry(Collection<Integer> childLevels) {
+    if (childLevels.isEmpty()) {
+      return Set.of();
+    }
+
+    String hql =
+        """
+        select distinct p.uid from OrganisationUnit ou join ou.parent p \
+        where ou.hierarchyLevel in :levels and ou.geometry is not null""";
+
+    Set<UID> uids = new HashSet<>();
+    for (String uid :
+        getSession()
+            .createQuery(hql, String.class)
+            .setParameterList("levels", childLevels)
+            .list()) {
+      uids.add(UID.of(uid));
+    }
+    return uids;
   }
 
   @Override

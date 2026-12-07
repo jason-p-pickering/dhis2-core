@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2004-2022, University of Oslo
+ * Copyright (c) 2004-2026, University of Oslo
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -462,7 +462,8 @@ public enum ConfigurationKey {
 
   /**
    * Skip building indexes for dimensional columns on analytics tables for the comma-separated list
-   * of dimension identifiers. Experimental.
+   * of dimension identifiers. The value {@code id} skips the index on the {@code id} column of the
+   * data value and completeness tables, which is only used by continuous analytics. Experimental.
    */
   ANALYTICS_TABLE_SKIP_INDEX("analytics.table.skip_index", "", false),
 
@@ -553,6 +554,12 @@ public enum ConfigurationKey {
   /** Threshold in milliseconds for logging slow queries at WARN level. */
   LOGGING_QUERY_SLOW_THRESHOLD(
       "logging.query.slow_threshold", String.valueOf(SECONDS.toMillis(1)), false),
+
+  /**
+   * Adds the authenticated user's UID as the {@code X-User-ID} response header, so a reverse proxy
+   * can record it in its access log. (default: off).
+   */
+  LOGGING_USER_ID_HEADER_ENABLED("logging.user_id_header.enabled", Constants.OFF, false),
 
   /** Base URL to the DHIS 2 instance. */
   SERVER_BASE_URL("server.base.url", "", false),

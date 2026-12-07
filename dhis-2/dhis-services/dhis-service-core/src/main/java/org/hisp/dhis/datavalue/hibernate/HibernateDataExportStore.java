@@ -31,7 +31,7 @@ package org.hisp.dhis.datavalue.hibernate;
 
 import static java.lang.System.currentTimeMillis;
 import static java.util.function.Function.identity;
-import static org.hisp.dhis.query.JpaQueryUtils.generateSQlQueryForSharingCheck;
+import static org.hisp.dhis.query.JpaQueryUtils.generateNullSafeSQlQueryForSharingCheck;
 import static org.hisp.dhis.security.acl.AclService.LIKE_READ_DATA;
 import static org.hisp.dhis.user.CurrentUserUtil.getCurrentUserDetails;
 
@@ -61,6 +61,8 @@ import org.hisp.dhis.sql.SQL;
 import org.hisp.dhis.user.CurrentUserUtil;
 import org.hisp.dhis.user.UserDetails;
 import org.intellij.lang.annotations.Language;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 @Slf4j
@@ -68,7 +70,11 @@ import org.springframework.stereotype.Repository;
 @RequiredArgsConstructor
 public class HibernateDataExportStore implements DataExportStore {
 
+  /** Matches the fetch size already used by the plain {@code JdbcTemplate} stores. */
+  private static final int EXPORT_FETCH_SIZE = 1000;
+
   private final EntityManager entityManager;
+  private final JdbcTemplate jdbcTemplate;
 
   @Override
   @CheckForNull
@@ -117,7 +123,11 @@ public class HibernateDataExportStore implements DataExportStore {
   @Override
   @UsageTestOnly
   public List<DataExportValue> getAllDataValues() {
-    return exportValues(DataExportParams.builder().includeDeleted(false).build()).toList();
+    // closing the stream releases the connection when this is called outside a transaction
+    try (Stream<DataExportValue> values =
+        exportValues(DataExportParams.builder().includeDeleted(false).build())) {
+      return values.toList();
+    }
   }
 
   @Nonnull
@@ -134,7 +144,10 @@ public class HibernateDataExportStore implements DataExportStore {
             ? null
             : getAllowedAocIds(api, currentUser, params.getAttributeOptionCombos());
     if (aocAllowed != null && aocAllowed.length == 0) return Stream.empty();
-    return createExportQuery(params, api, currentUser, aocAllowed).stream()
+    // the export itself goes through plain JDBC: no per-column Hibernate type handling per row,
+    // and the JdbcTemplate's fetch size lets the driver stream rows instead of buffering them all
+    SQL.QueryAPI exportApi = NativeSQL.of(new NamedParameterJdbcTemplate(jdbcTemplate));
+    return createExportQuery(params, exportApi, currentUser, aocAllowed).stream()
         .map(DataExportValue::of);
   }
 
@@ -279,7 +292,11 @@ public class HibernateDataExportStore implements DataExportStore {
                 Map.entry(Order.PE, "pe.startdate, pe.enddate"),
                 Map.entry(Order.CREATED, "dv.created"),
                 Map.entry(Order.DE, "deid"),
-                Map.entry(Order.AOC, "aocid")));
+                Map.entry(Order.AOC, "aocid")))
+        // without this, Hibernate leaves the JDBC fetch size unset (0), which for the PostgreSQL
+        // driver means "fetch the whole result in one round trip" - i.e. no real streaming, no
+        // matter how large the export
+        .setFetchSize(EXPORT_FETCH_SIZE);
   }
 
   @CheckForNull
@@ -352,7 +369,7 @@ public class HibernateDataExportStore implements DataExportStore {
   public List<String> getDataSetsNoDataReadAccess(@Nonnull Stream<UID> dataSets) {
     UserDetails user = getCurrentUserDetails();
     if (user.isSuper()) return List.of();
-    String accessSql = generateSQlQueryForSharingCheck("ds.sharing", user, LIKE_READ_DATA);
+    String accessSql = generateNullSafeSQlQueryForSharingCheck("ds.sharing", user, LIKE_READ_DATA);
     String sql =
         """
       SELECT ds.uid
@@ -382,7 +399,7 @@ public class HibernateDataExportStore implements DataExportStore {
 
   static QueryBuilder createAllowedAocQuery(
       SQL.QueryAPI api, UserDetails user, @CheckForNull List<UID> attributeOptionCombos) {
-    String accessSql = generateSQlQueryForSharingCheck("co.sharing", user, LIKE_READ_DATA);
+    String accessSql = generateNullSafeSQlQueryForSharingCheck("co.sharing", user, LIKE_READ_DATA);
     String sql =
         """
       SELECT DISTINCT ccoc.categoryoptioncomboid
@@ -433,7 +450,7 @@ public class HibernateDataExportStore implements DataExportStore {
   public List<String> getAocNoDataReadAccess(@Nonnull Stream<UID> attributeOptionCombos) {
     UserDetails user = getCurrentUserDetails();
     if (user.isSuper()) return List.of();
-    String accessSql = generateSQlQueryForSharingCheck("co.sharing", user, LIKE_READ_DATA);
+    String accessSql = generateNullSafeSQlQueryForSharingCheck("co.sharing", user, LIKE_READ_DATA);
     String sql =
         """
       SELECT coc.uid
