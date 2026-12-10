@@ -29,6 +29,9 @@
  */
 package org.hisp.dhis.tracker.export.trackedentity.aggregates;
 
+import static org.hisp.dhis.tracker.export.JdbcAttributeOptionComboUid.READABLE_AOCS;
+import static org.hisp.dhis.tracker.export.JdbcAttributeOptionComboUid.readableCondition;
+
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
 import java.sql.ResultSet;
@@ -42,8 +45,8 @@ import org.hisp.dhis.attribute.AttributeValues;
 import org.hisp.dhis.common.ValueType;
 import org.hisp.dhis.organisationunit.OrganisationUnit;
 import org.hisp.dhis.program.Program;
-import org.hisp.dhis.query.JpaQueryUtils;
-import org.hisp.dhis.security.acl.AclService;
+import org.hisp.dhis.security.acl.AccessControlStore;
+import org.hisp.dhis.security.acl.DataReadableAocs;
 import org.hisp.dhis.trackedentity.TrackedEntityAttribute;
 import org.hisp.dhis.trackedentity.TrackedEntityType;
 import org.hisp.dhis.tracker.export.Geometries;
@@ -142,30 +145,18 @@ class TrackedEntityStore {
       exists (select 1 from enrollment e
               where e.trackedentityid = teop.trackedentityid
                 and e.programid = teop.programid
-                and e.attributeoptioncomboid in (:readableAttributeOptionComboIds))""";
-
-  /**
-   * Returns the attribute option combos of the given tracked entities' enrollments the user can
-   * read, so the sharing is evaluated once per attribute option combo instead of once per
-   * enrollment.
-   */
-  private static final String GET_READABLE_ENROLLMENT_ATTRIBUTE_OPTION_COMBOS =
-      """
-      select cocco.categoryoptioncomboid
-      from categoryoptioncombos_categoryoptions cocco
-      join categoryoption co on co.categoryoptionid = cocco.categoryoptionid
-      where cocco.categoryoptioncomboid in (
-        select distinct e.attributeoptioncomboid from enrollment e
-        where e.trackedentityid in (:ids)
-      )
-      group by cocco.categoryoptioncomboid
-      having bool_and(coalesce((%s), false))
-      """;
+                and %s)"""
+          .formatted(readableCondition("e.attributeoptioncomboid"));
 
   private final NamedParameterJdbcTemplate jdbcTemplate;
 
-  TrackedEntityStore(@Qualifier("readOnlyJdbcTemplate") JdbcTemplate jdbcTemplate) {
+  private final AccessControlStore accessControlStore;
+
+  TrackedEntityStore(
+      @Qualifier("readOnlyJdbcTemplate") JdbcTemplate jdbcTemplate,
+      AccessControlStore accessControlStore) {
     this.jdbcTemplate = new NamedParameterJdbcTemplate(jdbcTemplate);
+    this.accessControlStore = accessControlStore;
   }
 
   Map<String, TrackedEntity> getTrackedEntities(List<Long> ids) {
@@ -214,32 +205,25 @@ class TrackedEntityStore {
 
     MapSqlParameterSource params =
         new MapSqlParameterSource().addValue("ids", ids).addValue("programIds", programIds);
-    String sql = GET_PROGRAM_OWNERS;
-    if (!user.isSuper()) {
-      List<Long> readableAttributeOptionComboIds =
-          getReadableEnrollmentAttributeOptionCombos(ids, user);
-      if (readableAttributeOptionComboIds.isEmpty()) {
-        sql += " and " + NO_ENROLLMENT;
-      } else {
-        sql += " and (" + NO_ENROLLMENT + " or " + READABLE_ENROLLMENT + ")";
-        params.addValue("readableAttributeOptionComboIds", readableAttributeOptionComboIds);
-      }
+    StringBuilder sql = new StringBuilder(GET_PROGRAM_OWNERS);
+    DataReadableAocs readable =
+        accessControlStore.getDataReadableAttributeOptionCombos(jdbcTemplate, user, null);
+    if (readable.isNone()) {
+      sql.append(" and ").append(NO_ENROLLMENT);
+    } else if (!readable.isUnrestricted()) {
+      sql.append(" and (")
+          .append(NO_ENROLLMENT)
+          .append(" or ")
+          .append(READABLE_ENROLLMENT)
+          .append(")");
+      params.addValue(READABLE_AOCS, readable.ids());
     }
 
     jdbcTemplate.query(
-        sql,
+        sql.toString(),
         params,
         (RowCallbackHandler) rs -> programOwners.put(rs.getString("key"), mapProgramOwner(rs)));
     return programOwners;
-  }
-
-  private List<Long> getReadableEnrollmentAttributeOptionCombos(List<Long> ids, UserDetails user) {
-    String sql =
-        String.format(
-            GET_READABLE_ENROLLMENT_ATTRIBUTE_OPTION_COMBOS,
-            JpaQueryUtils.generateSQlQueryForSharingCheck(
-                "co.sharing", user, AclService.LIKE_READ_DATA));
-    return jdbcTemplate.queryForList(sql, new MapSqlParameterSource("ids", ids), Long.class);
   }
 
   private static TrackedEntity mapTrackedEntity(ResultSet rs) throws SQLException {
