@@ -29,24 +29,25 @@
  */
 package org.hisp.dhis.validation;
 
-import static org.hisp.dhis.system.deletion.DeletionVeto.ACCEPT;
-
-import lombok.RequiredArgsConstructor;
+import java.util.Map;
 import org.hisp.dhis.category.CategoryOptionCombo;
 import org.hisp.dhis.organisationunit.OrganisationUnit;
-import org.hisp.dhis.system.deletion.DeletionHandler;
 import org.hisp.dhis.system.deletion.DeletionVeto;
+import org.hisp.dhis.system.deletion.JdbcDeletionHandler;
 import org.springframework.stereotype.Component;
 
 /**
+ * Deletes the validation results of a deleted organisation unit or attribute option combo, and
+ * vetoes the deletion of a validation rule that has validation results.
+ *
+ * <p>Uses SQL by id, so the validation results are not loaded. Validation results have no cache
+ * region, and no other entity maps a collection of them.
+ *
  * @author Stian Sandvold
  */
 @Component
-@RequiredArgsConstructor
-public class ValidationResultDeletionHandler extends DeletionHandler {
+public class ValidationResultDeletionHandler extends JdbcDeletionHandler {
   private static final DeletionVeto VETO = new DeletionVeto(ValidationResult.class);
-
-  private final ValidationResultService validationResultService;
 
   @Override
   protected void register() {
@@ -57,47 +58,27 @@ public class ValidationResultDeletionHandler extends DeletionHandler {
   }
 
   private void deleteValidationRule(ValidationRule validationRule) {
-    validationResultService
-        .getAllValidationResults()
-        .forEach(
-            validationResult -> {
-              if (validationResult.getValidationRule().equals(validationRule)) {
-                validationResultService.deleteValidationResult(validationResult);
-              }
-            });
+    delete(
+        "delete from validationresult where validationruleid = :id",
+        Map.of("id", validationRule.getId()));
   }
 
   private void deleteOrganisationUnit(OrganisationUnit organisationUnit) {
-    validationResultService
-        .getAllValidationResults()
-        .forEach(
-            validationResult -> {
-              if (validationResult.getOrganisationUnit().equals(organisationUnit)) {
-                validationResultService.deleteValidationResult(validationResult);
-              }
-            });
+    delete(
+        "delete from validationresult where organisationunitid = :id",
+        Map.of("id", organisationUnit.getId()));
   }
 
-  private void deleteCategoryOptionCombo(CategoryOptionCombo dataElementCategoryOptionCombo) {
-    validationResultService
-        .getAllValidationResults()
-        .forEach(
-            validationResult -> {
-              if (validationResult
-                  .getAttributeOptionCombo()
-                  .equals(dataElementCategoryOptionCombo)) {
-                validationResultService.deleteValidationResult(validationResult);
-              }
-            });
+  private void deleteCategoryOptionCombo(CategoryOptionCombo attributeOptionCombo) {
+    delete(
+        "delete from validationresult where attributeoptioncomboid = :id",
+        Map.of("id", attributeOptionCombo.getId()));
   }
 
   private DeletionVeto allowDeleteValidationRule(ValidationRule validationRule) {
-    for (ValidationResult validationResult : validationResultService.getAllValidationResults()) {
-      if (validationResult.getValidationRule().equals(validationRule)) {
-        return VETO;
-      }
-    }
-
-    return ACCEPT;
+    return vetoIfExists(
+        VETO,
+        "select 1 from validationresult where validationruleid = :id limit 1",
+        Map.of("id", validationRule.getId()));
   }
 }
