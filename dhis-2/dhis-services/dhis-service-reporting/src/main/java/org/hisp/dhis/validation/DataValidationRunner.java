@@ -464,6 +464,7 @@ public class DataValidationRunner {
       params.setPeriodTypes(periodTypeX.getAllowedPeriodTypes());
       params.setCoDimensionConstraints(context.getCoDimensionConstraints());
       params.setCogDimensionConstraints(context.getCogDimensionConstraints());
+      params.setValuesOnly(true);
 
       if (context.getAttributeCombo() != null) {
         params.setAttributeOptionCombos(List.of(context.getAttributeCombo()));
