@@ -37,6 +37,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.hibernate.Hibernate;
 import org.hisp.dhis.common.BaseIdentifiableObject;
 import org.hisp.dhis.common.IdentifiableObjectManager;
@@ -46,6 +47,7 @@ import org.hisp.dhis.common.event.CollectionMembershipChangedEvent;
 import org.hisp.dhis.feedback.TypeReport;
 import org.hisp.dhis.organisationunit.OrganisationUnit;
 import org.hisp.dhis.organisationunit.OrganisationUnitGroup;
+import org.hisp.dhis.program.Program;
 import org.hisp.dhis.test.config.QueryCountDataSourceProxy;
 import org.hisp.dhis.test.integration.PostgresIntegrationTestBase;
 import org.junit.jupiter.api.BeforeEach;
@@ -71,6 +73,14 @@ class CollectionItemsQueryCountTest extends PostgresIntegrationTestBase {
   private static final String MEMBERS_ROLE = OrganisationUnitGroup.class.getName() + ".members";
   private static final String GROUPS_ROLE = OrganisationUnit.class.getName() + ".groups";
   private static final int UNITS = 6;
+  private static final String PROGRAM_JOIN_TABLE = "program_organisationunits";
+
+  /**
+   * Only the statement that loads the members of the collection selects from the aliased join table
+   * (Hibernate derives the alias from the role name). The delete has no alias, and the membership
+   * check of an unloaded set selects from the program and joins the join table.
+   */
+  private static final String MEMBER_HYDRATION = "from " + PROGRAM_JOIN_TABLE + " organisati";
 
   @Autowired private CollectionService collectionService;
   @Autowired private IdentifiableObjectManager manager;
@@ -78,6 +88,8 @@ class CollectionItemsQueryCountTest extends PostgresIntegrationTestBase {
 
   private UID group;
   private final List<UID> units = new ArrayList<>();
+  private UID program;
+  private UID outsider;
 
   @BeforeEach
   void setUp() {
@@ -89,6 +101,40 @@ class CollectionItemsQueryCountTest extends PostgresIntegrationTestBase {
       manager.save(unit);
       units.add(UID.of(unit));
     }
+    Program programOwner = createProgram('A');
+    programOwner.setOrganisationUnits(
+        Set.copyOf(units.stream().map(uid -> manager.get(OrganisationUnit.class, uid)).toList()));
+    manager.save(programOwner);
+    program = UID.of(programOwner);
+    OrganisationUnit unassigned = createOrganisationUnit('Z');
+    manager.save(unassigned);
+    outsider = UID.of(unassigned);
+  }
+
+  @Test
+  void removingProgramOrgUnitDoesNotLoadTheCollection() throws Exception {
+    TypeReport report = deleteProgramUnits(List.of(units.get(0)));
+
+    assertEquals(1, report.getStats().deleted());
+    assertEquals(
+        0,
+        QueryCountDataSourceProxy.countCapturedSqlMatching(MEMBER_HYDRATION),
+        "the org units of the program must not be loaded");
+    // one query reads the membership of the item, one JDBC batch deletes the row
+    assertEquals(2, QueryCountDataSourceProxy.countCapturedSqlMatching(PROGRAM_JOIN_TABLE));
+  }
+
+  @Test
+  void removingAbsentProgramOrgUnitIsIgnored() throws Exception {
+    TypeReport report = deleteProgramUnits(List.of(outsider));
+
+    assertEquals(0, report.getStats().deleted());
+    assertEquals(1, report.getStats().ignored());
+    assertEquals(0, QueryCountDataSourceProxy.countCapturedSqlMatching(MEMBER_HYDRATION));
+    assertEquals(
+        0,
+        QueryCountDataSourceProxy.countCapturedSqlMatching("delete from " + PROGRAM_JOIN_TABLE),
+        "nothing to delete");
   }
 
   @Test
@@ -114,6 +160,24 @@ class CollectionItemsQueryCountTest extends PostgresIntegrationTestBase {
     QueryCountDataSourceProxy.clearCapturedSql();
     merge(additions, deletions);
     return QueryCountDataSourceProxy.countCapturedSqlMatching(JOIN_TABLE);
+  }
+
+  private TypeReport deleteProgramUnits(List<UID> deletions) throws Exception {
+    clearSession();
+    QueryCountDataSourceProxy.clearCapturedSql();
+    Program owner = manager.get(Program.class, program);
+    TypeReport report =
+        collectionService.delCollectionItems(
+            owner,
+            "organisationUnits",
+            deletions.stream()
+                .map(uid -> new BaseIdentifiableObject(uid.getValue(), "", ""))
+                .toList());
+
+    assertFalse(
+        Hibernate.isInitialized(owner.getOrganisationUnits()),
+        "organisation units must stay unloaded");
+    return report;
   }
 
   private TypeReport merge(List<UID> additions, List<UID> deletions) throws Exception {
