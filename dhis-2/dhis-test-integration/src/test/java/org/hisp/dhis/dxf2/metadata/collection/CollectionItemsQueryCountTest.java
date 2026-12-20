@@ -40,13 +40,17 @@ import java.util.Map;
 import java.util.Set;
 import org.hibernate.Hibernate;
 import org.hisp.dhis.common.BaseIdentifiableObject;
+import org.hisp.dhis.common.IdentifiableObject;
 import org.hisp.dhis.common.IdentifiableObjectManager;
 import org.hisp.dhis.common.IdentifiableObjects;
 import org.hisp.dhis.common.UID;
 import org.hisp.dhis.common.event.CollectionMembershipChangedEvent;
+import org.hisp.dhis.dataset.DataSet;
 import org.hisp.dhis.feedback.TypeReport;
 import org.hisp.dhis.organisationunit.OrganisationUnit;
 import org.hisp.dhis.organisationunit.OrganisationUnitGroup;
+import org.hisp.dhis.period.PeriodType;
+import org.hisp.dhis.period.PeriodTypeEnum;
 import org.hisp.dhis.program.Program;
 import org.hisp.dhis.test.config.QueryCountDataSourceProxy;
 import org.hisp.dhis.test.integration.PostgresIntegrationTestBase;
@@ -82,6 +86,11 @@ class CollectionItemsQueryCountTest extends PostgresIntegrationTestBase {
    */
   private static final String MEMBER_HYDRATION = "from " + PROGRAM_JOIN_TABLE + " organisati";
 
+  private static final String SOURCES_JOIN_TABLE = "datasetsource";
+
+  /** As {@link #MEMBER_HYDRATION}, for the sources of a data set. */
+  private static final String SOURCES_HYDRATION = "from " + SOURCES_JOIN_TABLE + " sources";
+
   @Autowired private CollectionService collectionService;
   @Autowired private IdentifiableObjectManager manager;
   @Autowired private ApplicationEvents events;
@@ -90,6 +99,7 @@ class CollectionItemsQueryCountTest extends PostgresIntegrationTestBase {
   private final List<UID> units = new ArrayList<>();
   private UID program;
   private UID outsider;
+  private UID dataSet;
 
   @BeforeEach
   void setUp() {
@@ -109,6 +119,55 @@ class CollectionItemsQueryCountTest extends PostgresIntegrationTestBase {
     OrganisationUnit unassigned = createOrganisationUnit('Z');
     manager.save(unassigned);
     outsider = UID.of(unassigned);
+    DataSet dataSetOwner = createDataSet('A', PeriodType.getPeriodType(PeriodTypeEnum.MONTHLY));
+    units.forEach(
+        uid -> dataSetOwner.addOrganisationUnit(manager.get(OrganisationUnit.class, uid)));
+    manager.save(dataSetOwner);
+    dataSet = UID.of(dataSetOwner);
+  }
+
+  @Test
+  void addingProgramFromOrgUnitSideDoesNotLoadTheCollection() throws Exception {
+    TypeReport report = changeFromOrgUnitSide(outsider, "programs", program, true);
+
+    assertEquals(1, report.getStats().updated());
+    assertEquals(0, QueryCountDataSourceProxy.countCapturedSqlMatching(MEMBER_HYDRATION));
+    assertProgramHasUnit(outsider, true);
+  }
+
+  @Test
+  void removingProgramFromOrgUnitSideDoesNotLoadTheCollection() throws Exception {
+    TypeReport report = changeFromOrgUnitSide(units.get(0), "programs", program, false);
+
+    assertEquals(1, report.getStats().deleted());
+    assertEquals(0, QueryCountDataSourceProxy.countCapturedSqlMatching(MEMBER_HYDRATION));
+    assertProgramHasUnit(units.get(0), false);
+  }
+
+  @Test
+  void addingExistingProgramFromOrgUnitSideIsIgnored() throws Exception {
+    TypeReport report = changeFromOrgUnitSide(units.get(0), "programs", program, true);
+
+    assertEquals(0, report.getStats().updated());
+    assertEquals(1, report.getStats().ignored());
+    assertEquals(
+        0, QueryCountDataSourceProxy.countCapturedSqlMatching("insert into " + PROGRAM_JOIN_TABLE));
+  }
+
+  @Test
+  void addingDataSetFromOrgUnitSideDoesNotLoadTheCollection() throws Exception {
+    TypeReport report = changeFromOrgUnitSide(outsider, "dataSets", dataSet, true);
+
+    assertEquals(1, report.getStats().updated());
+    assertEquals(0, QueryCountDataSourceProxy.countCapturedSqlMatching(SOURCES_HYDRATION));
+  }
+
+  @Test
+  void removingDataSetFromOrgUnitSideDoesNotLoadTheCollection() throws Exception {
+    TypeReport report = changeFromOrgUnitSide(units.get(0), "dataSets", dataSet, false);
+
+    assertEquals(1, report.getStats().deleted());
+    assertEquals(0, QueryCountDataSourceProxy.countCapturedSqlMatching(SOURCES_HYDRATION));
   }
 
   @Test
@@ -160,6 +219,40 @@ class CollectionItemsQueryCountTest extends PostgresIntegrationTestBase {
     QueryCountDataSourceProxy.clearCapturedSql();
     merge(additions, deletions);
     return QueryCountDataSourceProxy.countCapturedSqlMatching(JOIN_TABLE);
+  }
+
+  /**
+   * Adds the item to, or removes it from, a collection of the org unit that the item owns, and
+   * checks that the item's own collection stays unloaded.
+   */
+  private TypeReport changeFromOrgUnitSide(UID unit, String property, UID item, boolean addition)
+      throws Exception {
+    clearSession();
+    QueryCountDataSourceProxy.clearCapturedSql();
+    OrganisationUnit owner = manager.get(OrganisationUnit.class, unit);
+    List<IdentifiableObject> items = List.of(new BaseIdentifiableObject(item.getValue(), "", ""));
+    TypeReport report =
+        addition
+            ? collectionService.addCollectionItems(owner, property, items)
+            : collectionService.delCollectionItems(owner, property, items);
+
+    Program programItem = manager.get(Program.class, program);
+    DataSet dataSetItem = manager.get(DataSet.class, dataSet);
+    assertFalse(
+        Hibernate.isInitialized(programItem.getOrganisationUnits()),
+        "organisation units of the program must stay unloaded");
+    assertFalse(
+        Hibernate.isInitialized(dataSetItem.getSources()),
+        "sources of the data set must stay unloaded");
+    return report;
+  }
+
+  private void assertProgramHasUnit(UID unit, boolean expected) {
+    clearSession();
+    assertEquals(
+        expected,
+        manager.get(Program.class, program).getOrganisationUnits().stream()
+            .anyMatch(ou -> ou.getUid().equals(unit.getValue())));
   }
 
   private TypeReport deleteProgramUnits(List<UID> deletions) throws Exception {

@@ -33,6 +33,7 @@ import static java.util.stream.Collectors.toList;
 import static org.hisp.dhis.dxf2.webmessage.WebMessageUtils.validateAndThrowErrors;
 
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceException;
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
@@ -162,8 +163,12 @@ public class DefaultCollectionService implements CollectionService {
         ErrorCode.E1108,
         item -> {
           Collection<IdentifiableObject> collection = getCollection(item, owningProperty);
+          CollectionPersister persister = collectionItemStore.prepare(collection);
 
-          if (!collection.contains(object)) {
+          if (persister != null) {
+            validateAndThrowErrors(() -> schemaValidator.validateProperty(property, object));
+            updateUnloadedItemCollection(persister, item, object, true, report);
+          } else if (!collection.contains(object)) {
             validateAndThrowErrors(() -> schemaValidator.validateProperty(property, object));
             collection.add(object);
             manager.update(item);
@@ -290,8 +295,12 @@ public class DefaultCollectionService implements CollectionService {
         ErrorCode.E1109,
         item -> {
           Collection<IdentifiableObject> collection = getCollection(item, owningProperty);
+          CollectionPersister persister = collectionItemStore.prepare(collection);
 
-          if (collection.contains(object)) {
+          if (persister != null) {
+            validateOwnedCollection(item, owningProperty, persister);
+            updateUnloadedItemCollection(persister, item, object, false, report);
+          } else if (collection.contains(object)) {
             validateAndThrowErrors(() -> schemaValidator.validateProperty(owningProperty, item));
             collection.remove(object);
             manager.update(item);
@@ -467,6 +476,28 @@ public class DefaultCollectionService implements CollectionService {
     void applyToItem(IdentifiableObject item) throws Exception;
   }
 
+  /**
+   * Adds the object to, or removes it from, the unloaded collection that the item owns, so that the
+   * other members of that collection are not loaded.
+   */
+  private void updateUnloadedItemCollection(
+      CollectionPersister persister,
+      IdentifiableObject item,
+      IdentifiableObject object,
+      boolean addition,
+      TypeReport report) {
+    if (collectionItemStore.update(persister, item, List.of(object), addition) == 0) {
+      report.ignoredInc(1);
+      return;
+    }
+    manager.update(item);
+    if (addition) {
+      report.updatedInc(1);
+    } else {
+      report.deletedInc(1);
+    }
+  }
+
   private void updateCollectionItems(
       Property property,
       Collection<String> itemCodes,
@@ -477,6 +508,10 @@ public class DefaultCollectionService implements CollectionService {
     for (IdentifiableObject item : getItems(property, itemCodes)) {
       try {
         update.applyToItem(item);
+      } catch (PersistenceException ex) {
+        // A failed statement aborts the transaction: as an item error it would be reported next to
+        // counted changes that the database rolls back
+        throw ex;
       } catch (Exception ex) {
         Class<?> itemType = property.getItemKlass();
         ObjectReport objectReport = new ObjectReport(itemType, index, item.getUid());
